@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Label Sheet</title>
+<style>
+  :root { color-scheme: light dark; --g: #1a8f3c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; background: #f4f5f7; color: #111; }
+  .card { max-width: 420px; margin: 12vh auto 0; background: #fff; border-radius: 16px; padding: 28px; box-shadow: 0 6px 24px rgba(0,0,0,.08); }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  p.sub { margin: 0 0 20px; color: #555; }
+  input { width: 100%; font-size: 20px; padding: 12px 14px; border: 1px solid #c9ccd1; border-radius: 10px; letter-spacing: .5px; }
+  input:focus { outline: 2px solid var(--g); border-color: transparent; }
+  button, a.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 44px; padding: 0 20px;
+    border: 0; border-radius: 999px; font: 600 16px/1 inherit; cursor: pointer; text-decoration: none; }
+  .primary { background: var(--g); color: #fff; }
+  .secondary { background: #e3e6ea; color: #111; }
+  button:disabled { opacity: .5; cursor: default; }
+  #go { width: 100%; margin-top: 14px; }
+  #msg { min-height: 24px; margin-top: 12px; color: #b3261e; font-weight: 500; }
+  #viewer { display: none; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 20px; background: #fff; border-bottom: 1px solid #ddd; }
+  header .meta { color: #555; font-size: 14px; flex: 1; min-width: 220px; }
+  iframe { display: block; width: 100%; height: calc(100vh - 70px); border: 0; background: #888; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #1c1c1e; color: #eee; } .card, header { background: #2c2c2e; border-color: #3a3a3c; }
+    p.sub, header .meta { color: #aaa; } input { background: #1c1c1e; color: #eee; border-color: #48484a; }
+    .secondary { background: #3a3a3c; color: #eee; } #msg { color: #ff8a80; }
+  }
+</style>
+</head>
+<body>
+<div class="card" id="login">
+  <h1>IMEI Label Sheet</h1>
+  <p class="sub">Enter the password shown in the app under <b>Sent</b>.</p>
+  <form id="f" autocomplete="off">
+    <input id="pw" type="text" inputmode="text" autocapitalize="off" spellcheck="false" placeholder="e.g. lamp482!" autofocus>
+    <button id="go" class="primary" type="submit">Open sheet</button>
+  </form>
+  <div id="msg" role="status"></div>
+</div>
+<div id="viewer">
+  <header>
+    <span class="meta" id="meta"></span>
+    <button class="primary" id="print" type="button">Print</button>
+    <a class="btn secondary" id="newtab" target="_blank" rel="noopener">Open in new tab</a>
+    <a class="btn secondary" id="dl">Download</a>
+    <button class="secondary" id="close" type="button">Close</button>
+  </header>
+  <iframe id="pdf" title="Label sheet"></iframe>
+</div>
+<script>
+const SALT = "imeilabels/v1/blackpager/labels", ITER = 300000;
+const $ = id => document.getElementById(id);
+const store = window.localStorage;
+let blobURL = null, timer = null;
+
+// --- slow-down after 3 wrong tries: 30s, then doubling up to 15 minutes (kept across reloads) ---
+function fails() { return +(store.getItem('iml-fails') || 0); }
+function lockedUntil() { return +(store.getItem('iml-lock') || 0); }
+function recordFail() {
+  const n = fails() + 1;
+  store.setItem('iml-fails', n);
+  if (n >= 3) store.setItem('iml-lock', Date.now() + Math.min(900, 30 * Math.pow(2, n - 3)) * 1000);
+  return n;
+}
+function clearFails() { store.removeItem('iml-fails'); store.removeItem('iml-lock'); }
+function tick() {
+  const left = Math.ceil((lockedUntil() - Date.now()) / 1000);
+  if (left > 0) {
+    $('go').disabled = true; $('pw').disabled = true;
+    $('msg').textContent = 'Too many wrong passwords. Try again in ' +
+      (left >= 60 ? Math.floor(left / 60) + 'm ' + (left % 60) + 's' : left + 's') + '.';
+  } else if ($('go').disabled && $('go').dataset.busy !== '1') {
+    $('go').disabled = false; $('pw').disabled = false; $('msg').textContent = ''; $('pw').focus();
+  }
+}
+setInterval(tick, 1000); tick();
+
+const hex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+
+async function derive(pw) {
+  const enc = new TextEncoder();
+  const base = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(SALT), iterations: ITER }, base, 384));
+  const key = await crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['decrypt']);
+  return { key, id: hex(bits.slice(32, 48)) };
+}
+
+async function openSheet(pw) {
+  const { key, id } = await derive(pw);
+  const ex = await fetch('expiry.json?t=' + Date.now(), { cache: 'no-store' });
+  const expiry = ex.ok ? await ex.json() : {};
+  if (!expiry[id] || new Date(expiry[id]) <= new Date()) return null;
+  const r = await fetch('s/' + id + '.bin?t=' + Date.now(), { cache: 'no-store' });
+  if (!r.ok) return null;
+  const buf = new Uint8Array(await r.arrayBuffer());
+  if (String.fromCharCode(...buf.slice(0, 4)) !== 'IML1') return null;
+  let plain;
+  try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(4, 16) }, key, buf.slice(16))); }
+  catch (e) { return null; }
+  const len = new DataView(plain.buffer).getUint32(0);
+  const meta = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + len)));
+  return { meta, pdf: plain.slice(4 + len) };
+}
+
+$('f').addEventListener('submit', async e => {
+  e.preventDefault();
+  if (Date.now() < lockedUntil()) return;
+  const pw = $('pw').value.trim().toLowerCase();
+  if (!pw) return;
+  $('go').disabled = true; $('go').dataset.busy = '1'; $('go').textContent = 'Checking…'; $('msg').textContent = '';
+  let sheet = null;
+  try { sheet = await openSheet(pw); } catch (err) { $('msg').textContent = 'Couldn’t load the sheet. Check your connection and try again.'; }
+  $('go').dataset.busy = '0'; $('go').textContent = 'Open sheet'; $('go').disabled = false;
+  if (!sheet) {
+    if (!$('msg').textContent) {
+      recordFail();
+      $('msg').textContent = 'No sheet found for that password — check it, or it may be over 8 hours old.';
+    }
+    tick();
+    return;
+  }
+  clearFails();
+  $('pw').value = '';
+  show(sheet);
+});
+
+function show({ meta, pdf }) {
+  if (blobURL) URL.revokeObjectURL(blobURL);
+  blobURL = URL.createObjectURL(new Blob([pdf], { type: 'application/pdf' }));
+  const sent = new Date(meta.sent), exp = new Date(meta.expires);
+  const t = d => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  $('meta').textContent = meta.count + ' label' + (meta.count === 1 ? '' : 's') + ' · sent ' + t(sent) +
+    ' · available until ' + t(exp);
+  $('pdf').src = blobURL;
+  $('newtab').href = blobURL;
+  $('dl').href = blobURL;
+  const stamp = sent.toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  $('dl').download = 'IMEI-Labels-' + stamp + '.pdf';
+  $('login').style.display = 'none';
+  $('viewer').style.display = 'block';
+  clearTimeout(timer);
+  timer = setTimeout(closeSheet, 15 * 60 * 1000); // hide again after 15 minutes
+}
+
+function closeSheet() {
+  $('pdf').src = 'about:blank';
+  if (blobURL) { URL.revokeObjectURL(blobURL); blobURL = null; }
+  $('viewer').style.display = 'none';
+  $('login').style.display = 'block';
+  $('pw').focus();
+}
+
+$('print').addEventListener('click', () => {
+  try { $('pdf').contentWindow.focus(); $('pdf').contentWindow.print(); }
+  catch (e) { window.open(blobURL, '_blank'); }
+});
+$('close').addEventListener('click', closeSheet);
+</script>
+</body>
+</html>
