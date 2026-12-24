@@ -1,0 +1,60 @@
+name: Delete label sheets after 8 hours
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+  actions: write
+concurrency:
+  group: cleanup
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Remove expired sheets and old history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import datetime, glob, json, os
+          now = datetime.datetime.now(datetime.timezone.utc)
+          try:
+              exp = json.load(open("expiry.json"))
+          except Exception:
+              exp = {}
+          keep = {}
+          for k, v in exp.items():
+              try:
+                  t = datetime.datetime.fromisoformat(v.replace("Z", "+00:00"))
+              except Exception:
+                  continue
+              if t > now:
+                  keep[k] = v
+          for f in glob.glob("s/*.bin"):
+              if os.path.basename(f)[:-4] not in keep:
+                  os.remove(f)
+          for f in ["latest.pdf", "latest.json"] + glob.glob("sheet-*.pdf"):
+              if os.path.exists(f):
+                  os.remove(f)
+          json.dump(keep, open("expiry.json", "w"), sort_keys=True, separators=(",", ":"))
+          PY
+          git add -A
+          head=$(git rev-parse HEAD)
+          count=$(git rev-list --count HEAD)
+          if git diff --cached --quiet && [ "$count" -le 1 ]; then echo "Nothing to clean"; exit 0; fi
+          tree=$(git write-tree)
+          commit=$(git -c user.name=label-cleanup -c user.email=actions@users.noreply.github.com commit-tree "$tree" -m "Remove expired sheets")
+          if ! git push --force-with-lease="refs/heads/${GITHUB_REF_NAME}:${head}" origin "$commit:refs/heads/${GITHUB_REF_NAME}"; then
+            echo "A sheet was sent meanwhile; cleaning up on the next run"; exit 0
+          fi
+          mode=$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .build_type 2>/dev/null || echo none)
+          if [ "$mode" = "workflow" ]; then
+            gh workflow run deploy.yml --ref "${GITHUB_REF_NAME}" || true
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" || true
+          fi
