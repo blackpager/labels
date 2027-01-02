@@ -1,0 +1,54 @@
+name: Publish label page
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      retry:
+        description: "Automatic retry number"
+        required: false
+        default: "0"
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  mode:
+    runs-on: ubuntu-latest
+    outputs:
+      type: ${{ steps.m.outputs.type }}
+    steps:
+      - id: m
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "type=$(gh api repos/${GITHUB_REPOSITORY}/pages --jq .build_type 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: mode
+    if: needs.mode.outputs.type == 'workflow'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.d.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: .
+      - id: d
+        uses: actions/deploy-pages@v4
+  # GitHub's Pages service sometimes fails a deploy ("No artifacts named github-pages"): try again, up to 3 times.
+  retry:
+    needs: deploy
+    if: failure() && needs.deploy.result == 'failure' && fromJSON(github.event.inputs.retry || '0') < 3
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ github.event.inputs.retry || '0' }}
+        run: |
+          sleep 45
+          gh workflow run deploy.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f retry=$((N + 1))
